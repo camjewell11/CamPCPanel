@@ -32,6 +32,10 @@ features and layout.
   When raising, lower the apps before the device, or something blares. Ending a boost restores
   the exact base scalar. A Windows volume change during a boost becomes the new boosted level.
   Changing the default output ends the boost.
+- A knob's range comes from `Knob::range(default output)`: a `ranges` entry for that device (ids
+  match in any case) or else `min`/`max`. `refresh_sessions` notices the default output change and
+  re-applies app and all-except knobs at their positions (`output_changed`); focused-app knobs are
+  skipped, since their position belongs to whichever app was focused when they were turned.
 - The boost state is saved to `boost.json` in the data dir, so a crash can be undone on the next
   start (`recover_boost`). A clean exit ends the boost through `Msg::Shutdown` from the
   `RunEvent::Exit` handler. Don't bypass that path with `std::process::exit`.

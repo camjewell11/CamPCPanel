@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type Keyboard
 import { api, appName } from "./api";
 import { maxLevel } from "./describe";
 import { AppIcon, Glyph } from "./icons";
-import type { Action, AudioSnapshot, Knob, MediaKey, Profile, Target, WindowApp } from "./types";
+import type { Action, AudioSnapshot, DeviceRange, Knob, MediaKey, Profile, Target, WindowApp } from "./types";
 import { SYSTEM_SOUNDS } from "./types";
 
 const SWATCHES = ["#3ddc84", "#1ca704", "#5b8cff", "#1149f5", "#8b6cff", "#ff5cc8", "#ff5c7a", "#ff0000", "#ff3d00", "#ffb020", "#f4f5f8", "#000000"];
@@ -345,41 +345,94 @@ function ActionEditor({ action, onChange, profiles, audio, label }: { action: Ac
 
 // ---------- knob ----------
 
+const sameDevice = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+/** Keeps a range inside what a target allows. */
+function clampRange<T extends { min: number; max: number }>(r: T, cap: number): T {
+  const max = Math.min(r.max, cap);
+  return { ...r, max, min: Math.min(r.min, max) };
+}
+
 export function KnobEditor({ index, knob, onChange, profiles, audio, placeholder }: { index: number; knob: Knob; onChange: (k: Knob) => void; profiles: Profile[]; audio: AudioSnapshot; placeholder: string }) {
   const set = (patch: Partial<Knob>) => onChange({ ...knob, ...patch });
   const cap = maxLevel(knob.target);
+  // Which range the slider edits: "" is the general one, otherwise an output device's own.
+  const [rangeOn, setRangeOn] = useState("");
+  const perDevice = knob.target.kind !== "mic" && knob.target.kind !== "none";
+  const ranges = knob.ranges ?? [];
+  const own = rangeOn ? ranges.find((r) => sameDevice(r.device, rangeOn)) : undefined;
+  const { min, max } = own ?? knob;
+  const deviceName = (id: string) => audio.outputs.find((d) => sameDevice(d.id, id))?.name ?? ranges.find((r) => sameDevice(r.device, id))?.name ?? "Unplugged device";
+  const setRange = (r: { min: number; max: number }) => {
+    if (!rangeOn) return set(r);
+    const next: DeviceRange = { device: own?.device ?? rangeOn, name: deviceName(rangeOn), ...r };
+    set({ ranges: [...ranges.filter((x) => !sameDevice(x.device, rangeOn)), next] });
+  };
+  const unplugged = ranges.filter((r) => !audio.outputs.some((d) => sameDevice(d.id, r.device)));
   return (
     <section className="editor" aria-label={`Knob ${index + 1}`}>
       <div className="editor-col wide">
         <h2>Turning knob {index + 1} controls</h2>
         <TargetEditor
           target={knob.target}
-          onChange={(target) => set({ target, min: Math.min(knob.min, maxLevel(target)), max: Math.min(knob.max, maxLevel(target)) })}
+          onChange={(target) =>
+            set({
+              target,
+              ...clampRange({ min: knob.min, max: knob.max }, maxLevel(target)),
+              ranges: target.kind === "mic" || target.kind === "none" ? [] : ranges.map((r) => clampRange(r, maxLevel(target))),
+            })
+          }
           audio={audio}
         />
         <div className="range-block">
           <Field
-            label={`Range ${knob.min}% to ${knob.max}%`}
+            label={`Range ${min}% to ${max}%`}
             hint={
-              cap > 100
-                ? "The knob's full turn covers this part of the volume. Past 100% boosts the app: Windows turns up and everything else turns down to match."
-                : "The knob's full turn covers this part of the volume."
+              rangeOn && !own
+                ? "This device uses the general range until you change it here."
+                : cap > 100
+                  ? "The knob's full turn covers this part of the volume. Past 100% boosts the app: Windows turns up and everything else turns down to match."
+                  : "The knob's full turn covers this part of the volume."
             }
           >
+            {perDevice && (
+              <div className="row range-device">
+                <select value={rangeOn} onChange={(e) => setRangeOn(e.target.value)} aria-label="Output device for this range">
+                  <option value="">Any output device</option>
+                  {audio.outputs.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                      {d.isDefault ? ", in use" : ""}
+                      {ranges.some((r) => sameDevice(r.device, d.id)) ? ", own range" : ""}
+                    </option>
+                  ))}
+                  {unplugged.map((r) => (
+                    <option key={r.device} value={r.device}>
+                      {r.name || "Unplugged device"}, unplugged, own range
+                    </option>
+                  ))}
+                </select>
+                {own && (
+                  <button className="ghost" onClick={() => (set({ ranges: ranges.filter((r) => r !== own) }), setRangeOn(""))}>
+                    Use the general range
+                  </button>
+                )}
+              </div>
+            )}
             <div
               className={`dual${cap > 100 ? " boostable" : ""}`}
               style={
                 {
-                  "--lo": `${(knob.min / cap) * 100}%`,
-                  "--hi": `${(knob.max / cap) * 100}%`,
+                  "--lo": `${(min / cap) * 100}%`,
+                  "--hi": `${(max / cap) * 100}%`,
                   "--full": `${(100 / cap) * 100}%`,
                   // Where 100% falls inside the selected stretch; past it the fill turns to the boost colour.
-                  "--split": `${knob.max <= knob.min ? 100 : Math.min(100, Math.max(0, ((100 - knob.min) / (knob.max - knob.min)) * 100))}%`,
+                  "--split": `${max <= min ? 100 : Math.min(100, Math.max(0, ((100 - min) / (max - min)) * 100))}%`,
                 } as CSSProperties
               }
             >
-              <input type="range" min={0} max={cap} value={knob.min} aria-label="Lowest volume" onChange={(e) => set({ min: Math.min(+e.target.value, knob.max) })} />
-              <input type="range" min={0} max={cap} value={knob.max} aria-label="Highest volume" onChange={(e) => set({ max: Math.max(+e.target.value, knob.min) })} />
+              <input type="range" min={0} max={cap} value={min} aria-label="Lowest volume" onChange={(e) => setRange({ min: Math.min(+e.target.value, max), max })} />
+              <input type="range" min={0} max={cap} value={max} aria-label="Highest volume" onChange={(e) => setRange({ min, max: Math.max(+e.target.value, min) })} />
             </div>
           </Field>
           <Field label="Response">

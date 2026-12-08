@@ -99,8 +99,8 @@ pub struct OverlayInfo {
     pub color: String,
 }
 
-/// The volume (0 to 1) a knob position maps to.
-pub fn knob_level(raw: u8, k: &Knob) -> f32 {
+/// The volume (0 to 1, or past 1 for a boost) a knob position maps to while `output` is the default output.
+pub fn knob_level(raw: u8, k: &Knob, output: Option<&str>) -> f32 {
     let mut f = raw as f32 / 255.0;
     if raw <= 2 {
         f = 0.0;
@@ -110,7 +110,8 @@ pub fn knob_level(raw: u8, k: &Knob) -> f32 {
     if k.curve == Curve::Fine {
         f *= f;
     }
-    let (lo, hi) = (k.min as f32 / 100.0, k.max as f32 / 100.0);
+    let (min, max) = k.range(output);
+    let (lo, hi) = (min as f32 / 100.0, max as f32 / 100.0);
     lo + f * (hi - lo)
 }
 
@@ -167,6 +168,8 @@ pub struct Engine {
     last_devices: Instant,
     outputs: Vec<Device>,
     inputs: Vec<Device>,
+    /// The default output as of the last session refresh, to notice when it changes.
+    default_output: Option<String>,
 }
 
 pub fn load_known(dir: &std::path::Path) -> HashMap<String, AppInfo> {
@@ -216,6 +219,7 @@ impl Engine {
             last_devices: long_ago,
             outputs: vec![],
             inputs: vec![],
+            default_output: None,
         };
         e.push_lighting();
         e.tick();
@@ -339,7 +343,8 @@ impl Engine {
         self.raw[i] = Some(raw);
         self.live.knobs[i].position = Some(pct(raw as f32 / 255.0));
         let k = self.knob(i);
-        let level = knob_level(raw, &k);
+        let output = self.audio.default_id(Flow::Output);
+        let level = knob_level(raw, &k, output.as_deref());
         let r = self.resolve(&k.target);
         let found = match &r {
             Resolved::Nothing => false,
@@ -649,6 +654,14 @@ impl Engine {
     fn refresh_sessions(&mut self, sync: bool) {
         let appeared = self.audio.refresh();
         self.last_sessions = Instant::now();
+        let output = self.audio.default_id(Flow::Output);
+        if output != self.default_output {
+            let first = self.default_output.is_none();
+            self.default_output = output;
+            if !first {
+                self.output_changed();
+            }
+        }
         if sync && self.config.settings.sync_new_apps {
             for app in appeared {
                 self.sync_new_app(&app);
@@ -663,8 +676,32 @@ impl Engine {
         self.update_levels();
     }
 
+    /// The default output changed: put each app knob's apps at the level its position means on the new
+    /// device, since a knob can have a different range there. Focused-app knobs are left alone, because
+    /// their position belongs to whatever app was focused when they were last turned.
+    fn output_changed(&mut self) {
+        let output = self.default_output.clone();
+        let name = self.audio.device_display_name(Flow::Output, output.as_deref()).unwrap_or_default();
+        crate::log!("default output is now {name}; applying knob positions");
+        for i in 0..KNOBS {
+            let Some(raw) = self.raw[i] else { continue };
+            let k = self.knob(i);
+            let level = knob_level(raw, &k, output.as_deref());
+            match &k.target {
+                Target::Apps { apps } if !apps.is_empty() => {
+                    self.audio.set_apps_volume(&Matcher::Apps(apps), level);
+                }
+                Target::AllExcept { apps } => {
+                    self.audio.set_apps_volume(&Matcher::AllExcept(apps), level);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// A newly started app takes the volume its knob is set to.
     fn sync_new_app(&mut self, app: &str) {
+        let output = self.audio.default_id(Flow::Output);
         for i in 0..KNOBS {
             let Some(raw) = self.raw[i] else { continue };
             let k = self.knob(i);
@@ -674,7 +711,7 @@ impl Engine {
                 _ => false,
             };
             if applies {
-                self.audio.set_apps_volume(&Matcher::Apps(&[app.to_string()]), knob_level(raw, &k));
+                self.audio.set_apps_volume(&Matcher::Apps(&[app.to_string()]), knob_level(raw, &k, output.as_deref()));
                 crate::log!("set {app} to knob {} position", i + 1);
             }
         }
@@ -778,15 +815,23 @@ mod tests {
     #[test]
     fn maps_knob_positions_to_levels() {
         let k = Knob::default();
-        assert_eq!(knob_level(0, &k), 0.0);
-        assert_eq!(knob_level(2, &k), 0.0, "snaps the bottom");
-        assert_eq!(knob_level(254, &k), 1.0, "snaps the top");
-        assert!((knob_level(128, &k) - 0.502).abs() < 0.01);
+        assert_eq!(knob_level(0, &k, None), 0.0);
+        assert_eq!(knob_level(2, &k, None), 0.0, "snaps the bottom");
+        assert_eq!(knob_level(254, &k, None), 1.0, "snaps the top");
+        assert!((knob_level(128, &k, None) - 0.502).abs() < 0.01);
         let trimmed = Knob { min: 20, max: 60, ..Knob::default() };
-        assert!((knob_level(0, &trimmed) - 0.2).abs() < 1e-6);
-        assert!((knob_level(255, &trimmed) - 0.6).abs() < 1e-6);
+        assert!((knob_level(0, &trimmed, None) - 0.2).abs() < 1e-6);
+        assert!((knob_level(255, &trimmed, None) - 0.6).abs() < 1e-6);
         let fine = Knob { curve: Curve::Fine, ..Knob::default() };
-        assert!((knob_level(128, &fine) - 0.252).abs() < 0.01);
+        assert!((knob_level(128, &fine, None) - 0.252).abs() < 0.01);
+        let per_device = Knob {
+            max: 150,
+            ranges: vec![crate::config::DeviceRange { device: "{monitor}".into(), name: String::new(), min: 0, max: 200 }],
+            ..Knob::default()
+        };
+        assert_eq!(knob_level(255, &per_device, Some("{headphones}")), 1.5);
+        assert_eq!(knob_level(255, &per_device, Some("{monitor}")), 2.0);
+        assert_eq!(knob_level(255, &per_device, None), 1.5);
     }
 
     #[test]

@@ -24,12 +24,23 @@ export type Action =
 
 export type Curve = "linear" | "fine";
 
+/** A knob's range while one output device is the Windows default. */
+export interface DeviceRange {
+  device: string;
+  /** The device's name when the range was set, shown while it's unplugged. */
+  name: string;
+  min: number;
+  max: number;
+}
+
 export interface Knob {
   label: string;
   color: string;
   target: Target;
   min: number;
   max: number;
+  /** Ranges that replace min/max while their device is the default output. */
+  ranges: DeviceRange[];
   curve: Curve;
   press: Action;
   hold: Action;

@@ -17,6 +17,9 @@ RGB ring). It replaces the stock PCPanel app. It is built with Tauri 2 (Rust) an
   raises the Windows volume and lowers every other app by the same amount, so only the boosted
   app gets louder. Boosted levels show in amber. Windows volume goes back to where it was once
   nothing needs the boost.
+- **Per-device ranges.** A knob can have its own range for each output device, such as 0–150% on
+  headphones and 0–200% on speakers. When the Windows default output changes, CamPanel re-applies
+  each app knob's position with the new device's range.
 - **Buttons.** Each button has separate actions for a press and for a half-second hold:
   - mute
   - media keys (play/pause, previous, next, stop)

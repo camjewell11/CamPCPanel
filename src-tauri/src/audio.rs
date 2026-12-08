@@ -415,13 +415,18 @@ impl Audio {
         self.seen_keys = keys;
         self.sessions = sessions;
         self.refreshed = Some(Instant::now());
-        // A boost stays on its device; once that's no longer the default output, end it.
+        self.end_stale_boost();
+        appeared
+    }
+
+    /// A boost stays on its device; once that's no longer the default output, end it. This has to
+    /// happen before any boost starts on the new default, since there's only one boost record.
+    fn end_stale_boost(&mut self) {
         if let Some(device) = self.boost.as_ref().map(|b| b.device.clone()) {
             if self.default_id(Flow::Output).as_deref() != Some(device.as_str()) {
                 self.rebalance(&device, None, Some(1.0));
             }
         }
-        appeared
     }
 
     fn fresh(&mut self) {
@@ -443,6 +448,7 @@ impl Audio {
     /// Past 1 boosts them, on the default output only; elsewhere they stop at 1.
     pub fn set_apps_volume(&mut self, m: &Matcher, level: f32) -> usize {
         self.fresh();
+        self.end_stale_boost();
         let level = level.clamp(0.0, MAX_LEVEL);
         let default = self.default_id(Flow::Output);
         let mut n = 0;
@@ -550,6 +556,10 @@ impl Audio {
                 crate::log!("volume boost ended");
             }
         } else {
+            if let Some(other) = self.boost.as_ref().filter(|b| b.device != device) {
+                // end_stale_boost should have ended it; say so rather than silently drop it.
+                crate::log!("replacing a boost on another device ({}, x{:.2}) without undoing it", other.device, other.gain);
+            }
             let set_db = unsafe { p.ep.GetMasterVolumeLevel().unwrap_or(p.db) };
             let mut apps = self.boost.take().filter(|b| b.device == device).map(|b| b.apps).unwrap_or_else(|| {
                 crate::log!("volume boost started");

@@ -509,6 +509,15 @@ main {
   flex: 1;
 }
 
+.range-device {
+  margin-bottom: 4px;
+}
+
+.range-device select {
+  flex: 1;
+  min-width: 0;
+}
+
 .field {
   display: flex;
   flex-direction: column;

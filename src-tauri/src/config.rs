@@ -106,6 +106,18 @@ pub enum Curve {
     Fine,
 }
 
+/// A knob's range while one output device is the Windows default.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeviceRange {
+    /// The Core Audio endpoint id.
+    pub device: String,
+    /// The device's name when the range was set, shown while it's unplugged.
+    pub name: String,
+    pub min: u8,
+    pub max: u8,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Knob {
@@ -115,9 +127,20 @@ pub struct Knob {
     pub target: Target,
     pub min: u8,
     pub max: u8,
+    /// Ranges that replace `min`/`max` while their device is the default output.
+    pub ranges: Vec<DeviceRange>,
     pub curve: Curve,
     pub press: Action,
     pub hold: Action,
+}
+
+impl Knob {
+    /// The (min, max) range in percent while `output` is the default output device.
+    pub fn range(&self, output: Option<&str>) -> (u8, u8) {
+        output
+            .and_then(|o| self.ranges.iter().find(|r| r.device.eq_ignore_ascii_case(o)))
+            .map_or((self.min, self.max), |r| (r.min, r.max))
+    }
 }
 
 impl Default for Knob {
@@ -128,6 +151,7 @@ impl Default for Knob {
             target: Target::None,
             min: 0,
             max: 100,
+            ranges: vec![],
             curve: Curve::Linear,
             press: Action::Mute,
             hold: Action::None,
@@ -223,8 +247,21 @@ impl Config {
                 p.knobs.push(Knob::default());
             }
             for k in &mut p.knobs {
-                k.max = k.max.min(k.target.max_level());
+                let cap = k.target.max_level();
+                k.max = k.max.min(cap);
                 k.min = k.min.min(k.max);
+                let mut seen = Vec::<String>::new();
+                k.ranges.retain(|r| {
+                    let id = r.device.to_lowercase();
+                    !id.is_empty() && !seen.contains(&id) && {
+                        seen.push(id);
+                        true
+                    }
+                });
+                for r in &mut k.ranges {
+                    r.max = r.max.min(cap);
+                    r.min = r.min.min(r.max);
+                }
                 if parse_color(&k.color).is_none() {
                     k.color = "#6c8cff".into();
                 }
@@ -357,6 +394,23 @@ mod tests {
         c.normalize();
         let k = &c.profiles[0].knobs;
         assert_eq!((k[0].max, k[1].max), (200, 100));
+    }
+
+    #[test]
+    fn picks_range_by_output_device() {
+        let mut c = Config::default();
+        let k = &mut c.profiles[0].knobs[2];
+        k.target = Target::Apps { apps: vec!["spotify.exe".into()] };
+        k.max = 150;
+        let r = |device: &str, max| DeviceRange { device: device.into(), name: String::new(), min: 0, max };
+        k.ranges = vec![r("{0.0.0}.{AA}", 250), r("{0.0.0}.{aa}", 120), r("", 90), r("{0.0.0}.{bb}", 120)];
+        c.normalize();
+        let k = &c.profiles[0].knobs[2];
+        assert_eq!(k.ranges.len(), 2, "drops duplicates and blank ids");
+        assert_eq!(k.range(Some("{0.0.0}.{aa}")), (0, 200), "caps at the target's limit");
+        assert_eq!(k.range(Some("{0.0.0}.{BB}")), (0, 120), "matches ids in any case");
+        assert_eq!(k.range(Some("{0.0.0}.{cc}")), (0, 150));
+        assert_eq!(k.range(None), (0, 150));
     }
 
     #[test]
