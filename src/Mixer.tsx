@@ -16,13 +16,14 @@ function Level({ value, muted, color, onChange, label }: { value: number; muted:
     }
   }, [drag, onChange]);
   const v = drag ?? value;
+  // Apps past 100% are boosted by a knob; the slider stops at 100 and the number shows the boost.
   return (
-    <div className={`level-row${muted ? " muted" : ""}`} style={{ "--fill": `${v}%`, ...(color ? { "--knob": color } : {}) } as CSSProperties}>
+    <div className={`level-row${muted ? " muted" : ""}`} style={{ "--fill": `${Math.min(v, 100)}%`, ...(color ? { "--knob": color } : {}) } as CSSProperties}>
       <input
         type="range"
         min={0}
         max={100}
-        value={v}
+        value={Math.min(v, 100)}
         aria-label={label}
         onChange={(e) => setDrag(+e.target.value)}
         onPointerUp={() => {
@@ -34,7 +35,7 @@ function Level({ value, muted, color, onChange, label }: { value: number; muted:
           setDrag(null);
         }}
       />
-      <span className="level-num">{v}</span>
+      <span className={`level-num${v > 100 && !muted ? " boosted" : ""}`}>{v}</span>
     </div>
   );
 }

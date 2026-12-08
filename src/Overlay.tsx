@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useEvent } from "./api";
+import { boostDb } from "./describe";
 import { AppIcon, Glyph } from "./icons";
 import type { OverlayInfo } from "./types";
 
@@ -19,6 +20,7 @@ export function Overlay() {
 
   if (!info) return null;
   const level = info.level;
+  const boosted = level !== null && level > 100 && !info.muted;
   return (
     <div className={`overlay${visible ? " in" : ""}${info.muted ? " muted" : ""}`} style={{ "--knob": info.color } as CSSProperties}>
       <div className="overlay-icon">
@@ -26,17 +28,18 @@ export function Overlay() {
       </div>
       <div className="overlay-text">
         <span className="overlay-title">{info.title}</span>
-        <span className="overlay-detail">{info.muted ? "Muted" : info.detail}</span>
+        <span className="overlay-detail">{info.muted ? "Muted" : boosted ? `Boosted ${boostDb(level)}` : info.detail}</span>
       </div>
       {level !== null && (
-        <span className="overlay-level">
+        <span className={`overlay-level${boosted ? " boosted" : ""}`}>
           {level}
           <small>%</small>
         </span>
       )}
       {level !== null && (
         <div className="overlay-bar">
-          <span style={{ width: `${level}%` }} />
+          <span style={{ width: `${Math.min(level, 100)}%` }} />
+          {boosted && <i style={{ width: `${level - 100}%` }} />}
         </div>
       )}
     </div>

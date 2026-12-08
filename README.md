@@ -13,6 +13,10 @@ RGB ring). It replaces the stock PCPanel app. It is built with Tauri 2 (Rust) an
   - the microphone
 
   You can set a volume range and a response curve, either even or finer at low volume.
+- **Volume boost.** App knobs can go past 100%, up to 200%, for apps that are too quiet. CamPanel
+  raises the Windows volume and lowers every other app by the same amount, so only the boosted
+  app gets louder. Boosted levels show in amber. Windows volume goes back to where it was once
+  nothing needs the boost.
 - **Buttons.** Each button has separate actions for a press and for a half-second hold:
   - mute
   - media keys (play/pause, previous, next, stop)

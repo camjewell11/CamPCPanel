@@ -92,3 +92,13 @@ export function actionSummary(a: Action, profiles: Profile[], outputs: Device[])
       return a.combo || "Shortcut";
   }
 }
+
+/** The top of a knob's range in percent: apps can be boosted to 200%, devices stop at 100%. Matches `Target::max_level`. */
+export function maxLevel(t: Target): number {
+  return t.kind === "apps" || t.kind === "focused" || t.kind === "allExcept" ? 200 : 100;
+}
+
+/** How much a level past 100% raises the sound, as "+4.1 dB". */
+export function boostDb(level: number): string {
+  return `+${(20 * Math.log10(level / 100)).toFixed(1)} dB`;
+}

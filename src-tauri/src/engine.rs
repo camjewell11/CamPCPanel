@@ -1,14 +1,14 @@
 //! The engine thread: turns knob and button events into volume changes and actions,
 //! follows the foreground app for auto profiles, and publishes live state to the UI.
 
-use crate::audio::{app_id_from_path, AppInfo, AppView, Audio, Device, Flow, Matcher, SYSTEM_SOUNDS};
+use crate::audio::{app_id_from_path, AppInfo, AppView, Audio, Device, Flow, Matcher, MAX_LEVEL, SYSTEM_SOUNDS};
 use crate::config::{parse_color, Action, Config, Curve, Knob, Store, Target, KNOBS};
 use crate::hid::{self, HidEvent, LightingSlot};
 use crate::{input, winutil};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -42,6 +42,8 @@ pub enum Msg {
     SetDeviceMute(Flow, String, bool),
     SetDefaultOutput(String),
     PreviewOverlay,
+    /// Undo any volume boost before the app exits, then reply.
+    Shutdown(Sender<()>),
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
@@ -120,8 +122,9 @@ pub fn accept_move(prev: Option<u8>, raw: u8) -> bool {
     }
 }
 
+/// 0 to 1 (or up to `MAX_LEVEL` for a boosted app) as a percentage.
 fn pct(v: f32) -> u8 {
-    (v.clamp(0.0, 1.0) * 100.0).round() as u8
+    (v.clamp(0.0, MAX_LEVEL) * 100.0).round() as u8
 }
 
 /// A knob's target with "focused" turned into the actual app.
@@ -178,7 +181,7 @@ impl Engine {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
-        let audio = match Audio::new(load_known(&data_dir)) {
+        let audio = match Audio::new(load_known(&data_dir), data_dir.join("boost.json")) {
             Ok(a) => a,
             Err(e) => {
                 crate::log!("Windows audio is unavailable: {e}");
@@ -293,6 +296,10 @@ impl Engine {
             Msg::SetAppMute(app, m) => {
                 self.audio.set_apps_mute(&Matcher::Apps(&[app]), m);
                 self.refresh_sessions(false);
+            }
+            Msg::Shutdown(done) => {
+                self.audio.end_boost();
+                let _ = done.send(());
             }
             Msg::SetDeviceVolume(flow, id, v) => {
                 self.audio.set_endpoint_volume(flow, Some(&id), v);

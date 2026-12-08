@@ -1,6 +1,7 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { api, appName } from "./api";
+import { maxLevel } from "./describe";
 import { AppIcon, Glyph } from "./icons";
 import type { Action, AudioSnapshot, Knob, MediaKey, Profile, Target, WindowApp } from "./types";
 import { SYSTEM_SOUNDS } from "./types";
@@ -346,16 +347,39 @@ function ActionEditor({ action, onChange, profiles, audio, label }: { action: Ac
 
 export function KnobEditor({ index, knob, onChange, profiles, audio, placeholder }: { index: number; knob: Knob; onChange: (k: Knob) => void; profiles: Profile[]; audio: AudioSnapshot; placeholder: string }) {
   const set = (patch: Partial<Knob>) => onChange({ ...knob, ...patch });
+  const cap = maxLevel(knob.target);
   return (
     <section className="editor" aria-label={`Knob ${index + 1}`}>
       <div className="editor-col wide">
         <h2>Turning knob {index + 1} controls</h2>
-        <TargetEditor target={knob.target} onChange={(target) => set({ target })} audio={audio} />
+        <TargetEditor
+          target={knob.target}
+          onChange={(target) => set({ target, min: Math.min(knob.min, maxLevel(target)), max: Math.min(knob.max, maxLevel(target)) })}
+          audio={audio}
+        />
         <div className="range-block">
-          <Field label={`Range ${knob.min}% to ${knob.max}%`} hint="The knob's full turn covers this part of the volume.">
-            <div className="dual" style={{ "--lo": `${knob.min}%`, "--hi": `${knob.max}%` } as CSSProperties}>
-              <input type="range" min={0} max={100} value={knob.min} aria-label="Lowest volume" onChange={(e) => set({ min: Math.min(+e.target.value, knob.max) })} />
-              <input type="range" min={0} max={100} value={knob.max} aria-label="Highest volume" onChange={(e) => set({ max: Math.max(+e.target.value, knob.min) })} />
+          <Field
+            label={`Range ${knob.min}% to ${knob.max}%`}
+            hint={
+              cap > 100
+                ? "The knob's full turn covers this part of the volume. Past 100% boosts the app: Windows turns up and everything else turns down to match."
+                : "The knob's full turn covers this part of the volume."
+            }
+          >
+            <div
+              className={`dual${cap > 100 ? " boostable" : ""}`}
+              style={
+                {
+                  "--lo": `${(knob.min / cap) * 100}%`,
+                  "--hi": `${(knob.max / cap) * 100}%`,
+                  "--full": `${(100 / cap) * 100}%`,
+                  // Where 100% falls inside the selected stretch; past it the fill turns to the boost colour.
+                  "--split": `${knob.max <= knob.min ? 100 : Math.min(100, Math.max(0, ((100 - knob.min) / (knob.max - knob.min)) * 100))}%`,
+                } as CSSProperties
+              }
+            >
+              <input type="range" min={0} max={cap} value={knob.min} aria-label="Lowest volume" onChange={(e) => set({ min: Math.min(+e.target.value, knob.max) })} />
+              <input type="range" min={0} max={cap} value={knob.max} aria-label="Highest volume" onChange={(e) => set({ max: Math.max(+e.target.value, knob.min) })} />
             </div>
           </Field>
           <Field label="Response">

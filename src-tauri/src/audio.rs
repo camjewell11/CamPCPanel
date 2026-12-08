@@ -4,9 +4,10 @@
 #![allow(non_snake_case)]
 
 use crate::winutil;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::core::{interface, IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -40,6 +41,23 @@ const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63d
 pub const SYSTEM_SOUNDS: &str = "#system";
 const SESSION_TTL: Duration = Duration::from_millis(1500);
 
+/// The loudest an app can be set: 200%. Past 100% is a boost (see `Boost`).
+pub const MAX_LEVEL: f32 = 2.0;
+
+/// A volume multiplier in decibels.
+pub fn gain_db(gain: f32) -> f32 {
+    20.0 * gain.max(1e-6).log10()
+}
+
+fn db_gain(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+/// The gain a device needs so each app on it can reach its volume: at least 1, at most `MAX_LEVEL`.
+pub fn needed_gain(volumes: impl IntoIterator<Item = f32>) -> f32 {
+    volumes.into_iter().fold(1.0f32, f32::max).min(MAX_LEVEL)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
     Output,
@@ -68,7 +86,8 @@ pub struct Device {
 pub struct AppView {
     pub id: String,
     pub name: String,
-    pub volume: u8,
+    /// 0 to 200; past 100 while boosted.
+    pub volume: u16,
     pub muted: bool,
     pub playing: bool,
 }
@@ -83,8 +102,55 @@ pub struct AppInfo {
 struct Session {
     app: String,
     key: String,
+    /// The output device the session plays on.
+    device: String,
     active: bool,
     volume: ISimpleAudioVolume,
+}
+
+impl Session {
+    /// The session's own Windows volume, 0 to 1.
+    fn real(&self) -> f32 {
+        unsafe { self.volume.GetMasterVolume().unwrap_or(0.0) }
+    }
+
+    fn set_real(&self, v: f32) -> bool {
+        unsafe { self.volume.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null()).is_ok() }
+    }
+}
+
+/// Windows caps an app at its device's volume. To play one louder, CamPanel raises the device by
+/// `gain` and divides every app's own volume on it by `gain`: everything else sounds the same, and
+/// an app can reach up to `gain` times its old maximum. Volumes CamPanel shows and sets are the
+/// apparent ones (own volume times gain). The gain is always just what the loudest app needs, so
+/// it returns to 1, and everything to normal, once no app is past 100%.
+struct Boost {
+    device: String,
+    gain: f32,
+    /// The device's level in dB without the boost.
+    base_db: f32,
+    /// The device's volume slider (0 to 1) without the boost, while it's known.
+    base_scalar: Option<f32>,
+    /// The level CamPanel last set, to notice when something else changes it.
+    set_db: f32,
+    /// Apps whose sessions are already scaled down for this boost.
+    apps: HashSet<String>,
+}
+
+/// What's on disk while a boost is on, so a crash can be undone at the next start.
+#[derive(Serialize, Deserialize)]
+struct BoostRecord {
+    device: String,
+    gain: f32,
+}
+
+/// A device level change worked out before it's made.
+struct Plan {
+    ep: IAudioEndpointVolume,
+    base_db: f32,
+    base_scalar: Option<f32>,
+    db: f32,
+    gain: f32,
 }
 
 /// Which sessions a knob or button acts on.
@@ -111,6 +177,8 @@ pub struct Audio {
     /// Every app seen with audio, for names and icons when it isn't running.
     pub known: HashMap<String, AppInfo>,
     pub known_changed: bool,
+    boost: Option<Boost>,
+    boost_path: PathBuf,
 }
 
 fn take_pwstr(p: PWSTR) -> String {
@@ -158,9 +226,10 @@ pub fn pretty_app_name(id: &str) -> String {
 }
 
 impl Audio {
-    pub fn new(known: HashMap<String, AppInfo>) -> windows::core::Result<Audio> {
+    /// `boost_path` records a boost in progress; one left by a crash is undone here.
+    pub fn new(known: HashMap<String, AppInfo>, boost_path: PathBuf) -> windows::core::Result<Audio> {
         let en: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-        Ok(Audio {
+        let mut a = Audio {
             en,
             sessions: vec![],
             refreshed: None,
@@ -168,7 +237,11 @@ impl Audio {
             pid_paths: HashMap::new(),
             known,
             known_changed: false,
-        })
+            boost: None,
+            boost_path,
+        };
+        a.recover_boost();
+        Ok(a)
     }
 
     pub fn devices(&self, flow: Flow) -> Vec<Device> {
@@ -208,15 +281,48 @@ impl Audio {
     }
 
     /// Volume (0 to 1) and mute of a device.
-    pub fn endpoint_state(&self, flow: Flow, id: Option<&str>) -> Option<(f32, bool)> {
-        let ep = self.endpoint(flow, id)?;
-        unsafe { Some((ep.GetMasterVolumeLevelScalar().ok()?, ep.GetMute().ok()?.as_bool())) }
+    /// The boost on a device, if `id` (or the default output, for None) has one.
+    fn boost_on(&self, flow: Flow, id: Option<&str>) -> Option<&Boost> {
+        if flow != Flow::Output {
+            return None;
+        }
+        let b = self.boost.as_ref()?;
+        let id = id.map(str::to_string).or_else(|| self.default_id(Flow::Output))?;
+        (b.device == id).then_some(b)
     }
 
-    pub fn set_endpoint_volume(&self, flow: Flow, id: Option<&str>, level: f32) -> bool {
-        self.endpoint(flow, id)
-            .map(|ep| unsafe { ep.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null()).is_ok() })
-            .unwrap_or(false)
+    /// Volume (0 to 1) and mute of a device. While boosted, the volume is the one the user set.
+    pub fn endpoint_state(&self, flow: Flow, id: Option<&str>) -> Option<(f32, bool)> {
+        let ep = self.endpoint(flow, id)?;
+        unsafe {
+            let mut level = ep.GetMasterVolumeLevelScalar().ok()?;
+            if let Some(b) = self.boost_on(flow, id) {
+                let unchanged = ep.GetMasterVolumeLevel().is_ok_and(|db| (db - b.set_db).abs() < 0.1);
+                if let (true, Some(base)) = (unchanged, b.base_scalar) {
+                    level = base;
+                }
+            }
+            Some((level, ep.GetMute().ok()?.as_bool()))
+        }
+    }
+
+    pub fn set_endpoint_volume(&mut self, flow: Flow, id: Option<&str>, level: f32) -> bool {
+        let Some(ep) = self.endpoint(flow, id) else { return false };
+        let level = level.clamp(0.0, 1.0);
+        let ok = unsafe { ep.SetMasterVolumeLevelScalar(level, std::ptr::null()).is_ok() };
+        // Boosted: that's the new unboosted level; raise the device above it again.
+        let boosted = self.boost_on(flow, id).map(|b| (b.device.clone(), b.gain));
+        if let (true, Some((device, gain))) = (ok, boosted) {
+            let base = unsafe { ep.GetMasterVolumeLevel().unwrap_or(0.0) };
+            if let Some(b) = self.boost.as_mut() {
+                b.base_db = base;
+                b.base_scalar = Some(level);
+                b.set_db = base;
+            }
+            self.fresh();
+            self.rebalance(&device, None, Some(gain));
+        }
+        ok
     }
 
     pub fn set_endpoint_mute(&self, flow: Flow, id: Option<&str>, mute: bool) -> bool {
@@ -254,6 +360,7 @@ impl Audio {
             if let Ok(coll) = self.en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
                 for i in 0..coll.GetCount().unwrap_or(0) {
                     let Ok(dev) = coll.Item(i) else { continue };
+                    let Some(device) = device_id(&dev) else { continue };
                     let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
                     let Ok(en) = mgr.GetSessionEnumerator() else { continue };
                     for j in 0..en.GetCount().unwrap_or(0) {
@@ -282,7 +389,7 @@ impl Audio {
                         };
                         let Ok(volume) = ctl.cast::<ISimpleAudioVolume>() else { continue };
                         let key = ctl2.GetSessionInstanceIdentifier().map(take_pwstr).unwrap_or_default();
-                        sessions.push(Session { app, key, active: state == AudioSessionStateActive, volume });
+                        sessions.push(Session { app, key, device: device.clone(), active: state == AudioSessionStateActive, volume });
                     }
                 }
             }
@@ -297,9 +404,23 @@ impl Audio {
                 }
             }
         }
+        // An app that starts during a boost would play louder by the gain; scale it like the rest.
+        if let Some(b) = self.boost.as_mut() {
+            for s in sessions.iter().filter(|s| s.device == b.device && !self.seen_keys.contains(&s.key)) {
+                if b.apps.insert(s.app.clone()) {
+                    s.set_real(s.real() / b.gain);
+                }
+            }
+        }
         self.seen_keys = keys;
         self.sessions = sessions;
         self.refreshed = Some(Instant::now());
+        // A boost stays on its device; once that's no longer the default output, end it.
+        if let Some(device) = self.boost.as_ref().map(|b| b.device.clone()) {
+            if self.default_id(Flow::Output).as_deref() != Some(device.as_str()) {
+                self.rebalance(&device, None, Some(1.0));
+            }
+        }
         appeared
     }
 
@@ -309,16 +430,169 @@ impl Audio {
         }
     }
 
-    /// Sets the volume of matching sessions; returns how many there were.
+    fn gain_on(&self, device: &str) -> f32 {
+        self.boost.as_ref().filter(|b| b.device == device).map_or(1.0, |b| b.gain)
+    }
+
+    /// A session's volume as the user sees it: its own volume times its device's boost.
+    fn apparent(&self, s: &Session) -> f32 {
+        s.real() * self.gain_on(&s.device)
+    }
+
+    /// Sets the volume (0 to `MAX_LEVEL`) of matching sessions; returns how many there were.
+    /// Past 1 boosts them, on the default output only; elsewhere they stop at 1.
     pub fn set_apps_volume(&mut self, m: &Matcher, level: f32) -> usize {
         self.fresh();
+        let level = level.clamp(0.0, MAX_LEVEL);
+        let default = self.default_id(Flow::Output);
         let mut n = 0;
         for s in self.sessions.iter().filter(|s| m.matches(&s.app)) {
-            if unsafe { s.volume.SetMasterVolume(level.clamp(0.0, 1.0), std::ptr::null()) }.is_ok() {
-                n += 1;
+            n += 1;
+            if Some(s.device.as_str()) != default.as_deref() {
+                s.set_real(level);
             }
         }
+        if let (true, Some(d)) = (n > 0, default) {
+            self.rebalance(&d, Some((m, level)), None);
+        }
         n
+    }
+
+    /// Ends any boost, putting the device and every app back to how they sound unboosted.
+    pub fn end_boost(&mut self) {
+        if let Some(device) = self.boost.as_ref().map(|b| b.device.clone()) {
+            self.fresh();
+            self.rebalance(&device, None, Some(1.0));
+        }
+    }
+
+    /// Applies `change` to a device's sessions and sets its gain to what they now need
+    /// (or to `force`), keeping every other session sounding the same.
+    fn rebalance(&mut self, device: &str, change: Option<(&Matcher, f32)>, force: Option<f32>) {
+        let old = self.gain_on(device);
+        let wanted: Vec<Option<(f32, bool)>> = self
+            .sessions
+            .iter()
+            .map(|s| {
+                (s.device == device).then(|| match change {
+                    Some((m, level)) if m.matches(&s.app) => (level, true),
+                    _ => (s.real() * old, false),
+                })
+            })
+            .collect();
+        let want = force.unwrap_or_else(|| needed_gain(wanted.iter().flatten().map(|w| w.0)));
+        let plan = if want > 1.0 || old > 1.0 || force.is_some() { self.plan_gain(device, want) } else { None };
+        let gain = plan.as_ref().map_or(old, |p| p.gain);
+        let regain = (gain - old).abs() > 1e-4;
+        let apply = |sessions: &[Session]| {
+            for (s, w) in sessions.iter().zip(&wanted) {
+                if let Some((v, changed)) = w {
+                    if *changed || regain {
+                        s.set_real(v / gain);
+                    }
+                }
+            }
+        };
+        match plan {
+            // Turning the device up: lower the apps first, so nothing blares for a moment.
+            Some(p) if gain >= old => {
+                apply(&self.sessions);
+                self.commit(device, p);
+            }
+            Some(p) => {
+                self.commit(device, p);
+                apply(&self.sessions);
+            }
+            None => {
+                if force.is_some() && self.gain_on(device) > 1.0 {
+                    // The device is gone; nothing to restore.
+                    self.boost = None;
+                    self.save_boost();
+                }
+                apply(&self.sessions);
+            }
+        }
+    }
+
+    fn plan_gain(&self, device: &str, want: f32) -> Option<Plan> {
+        let ep = self.endpoint(Flow::Output, Some(device))?;
+        unsafe {
+            let cur = ep.GetMasterVolumeLevel().ok()?;
+            let (mut lo, mut hi, mut step) = (0f32, 0f32, 0f32);
+            ep.GetVolumeRange(&mut lo, &mut hi, &mut step).ok()?;
+            let (base_db, base_scalar) = match self.boost.as_ref().filter(|b| b.device == device) {
+                Some(b) if (cur - b.set_db).abs() < 0.1 => (b.base_db, b.base_scalar),
+                // Changed elsewhere during the boost: the new level counts as boosted.
+                Some(b) => (cur - gain_db(b.gain), None),
+                None => (cur, ep.GetMasterVolumeLevelScalar().ok()),
+            };
+            let db = (base_db + gain_db(want.max(1.0))).min(hi);
+            Some(Plan { ep, base_db, base_scalar, db, gain: db_gain(db - base_db).max(1.0) })
+        }
+    }
+
+    fn commit(&mut self, device: &str, p: Plan) {
+        let ending = p.gain <= 1.0005;
+        unsafe {
+            match (ending, p.base_scalar) {
+                // Put the slider back exactly where it was.
+                (true, Some(s)) => {
+                    let _ = p.ep.SetMasterVolumeLevelScalar(s, std::ptr::null());
+                }
+                _ => {
+                    let _ = p.ep.SetMasterVolumeLevel(p.db, std::ptr::null());
+                }
+            }
+        }
+        if ending {
+            if self.boost.as_ref().is_some_and(|b| b.device == device) {
+                self.boost = None;
+                crate::log!("volume boost ended");
+            }
+        } else {
+            let set_db = unsafe { p.ep.GetMasterVolumeLevel().unwrap_or(p.db) };
+            let mut apps = self.boost.take().filter(|b| b.device == device).map(|b| b.apps).unwrap_or_else(|| {
+                crate::log!("volume boost started");
+                HashSet::new()
+            });
+            apps.extend(self.sessions.iter().filter(|s| s.device == device).map(|s| s.app.clone()));
+            self.boost = Some(Boost { device: device.to_string(), gain: p.gain, base_db: p.base_db, base_scalar: p.base_scalar, set_db, apps });
+        }
+        self.save_boost();
+    }
+
+    fn save_boost(&self) {
+        match &self.boost {
+            Some(b) => {
+                let rec = BoostRecord { device: b.device.clone(), gain: b.gain };
+                if let Ok(text) = serde_json::to_string(&rec) {
+                    let _ = std::fs::write(&self.boost_path, text);
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.boost_path);
+            }
+        }
+    }
+
+    /// Undoes a boost a crash left behind.
+    fn recover_boost(&mut self) {
+        let Some(rec) = std::fs::read_to_string(&self.boost_path).ok().and_then(|t| serde_json::from_str::<BoostRecord>(&t).ok()) else {
+            return;
+        };
+        self.refresh();
+        if let Some(ep) = self.endpoint(Flow::Output, Some(&rec.device)) {
+            unsafe {
+                if let Ok(cur) = ep.GetMasterVolumeLevel() {
+                    let _ = ep.SetMasterVolumeLevel(cur - gain_db(rec.gain), std::ptr::null());
+                }
+            }
+        }
+        for s in self.sessions.iter().filter(|s| s.device == rec.device) {
+            s.set_real(s.real() * rec.gain);
+        }
+        let _ = std::fs::remove_file(&self.boost_path);
+        crate::log!("undid a volume boost left from last time (x{:.2})", rec.gain);
     }
 
     pub fn set_apps_mute(&mut self, m: &Matcher, mute: bool) -> usize {
@@ -338,11 +612,9 @@ impl Audio {
         let mut level: Option<f32> = None;
         let mut all_muted = true;
         for s in self.sessions.iter().filter(|s| m.matches(&s.app)) {
-            unsafe {
-                let v = s.volume.GetMasterVolume().unwrap_or(0.0);
-                level = Some(level.map_or(v, |l: f32| l.max(v)));
-                all_muted &= s.volume.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-            }
+            let v = self.apparent(s);
+            level = Some(level.map_or(v, |l: f32| l.max(v)));
+            all_muted &= unsafe { s.volume.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
         }
         level.map(|l| (l, all_muted))
     }
@@ -355,10 +627,8 @@ impl Audio {
     pub fn app_views(&self) -> Vec<AppView> {
         let mut out: Vec<AppView> = vec![];
         for s in &self.sessions {
-            let (v, muted) = unsafe {
-                (s.volume.GetMasterVolume().unwrap_or(0.0), s.volume.GetMute().map(|b| b.as_bool()).unwrap_or(false))
-            };
-            let volume = (v * 100.0).round() as u8;
+            let muted = unsafe { s.volume.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
+            let volume = (self.apparent(s) * 100.0).round() as u16;
             if let Some(row) = out.iter_mut().find(|r| r.id == s.app) {
                 row.volume = row.volume.max(volume);
                 row.muted &= muted;
@@ -382,6 +652,15 @@ mod tests {
         assert_eq!(pretty_app_name("plex media server.exe"), "Plex Media Server");
         assert_eq!(pretty_app_name("obs64.exe"), "Obs64");
         assert_eq!(pretty_app_name(SYSTEM_SOUNDS), "System sounds");
+    }
+
+    #[test]
+    fn boost_math() {
+        assert_eq!(needed_gain([0.5, 0.8]), 1.0);
+        assert_eq!(needed_gain([0.5, 1.6]), 1.6);
+        assert_eq!(needed_gain([3.0]), MAX_LEVEL);
+        assert!((gain_db(2.0) - 6.0206).abs() < 1e-3);
+        assert!((db_gain(gain_db(1.6)) - 1.6).abs() < 1e-5);
     }
 
     #[test]

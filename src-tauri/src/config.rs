@@ -38,6 +38,16 @@ pub enum Target {
     },
 }
 
+impl Target {
+    /// The top of a knob's range, in percent: app targets can be boosted to 200%, devices stop at 100%.
+    pub fn max_level(&self) -> u8 {
+        match self {
+            Target::Apps { .. } | Target::Focused | Target::AllExcept { .. } => 200,
+            Target::None | Target::Master { .. } | Target::Mic { .. } => 100,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MediaKey {
@@ -213,7 +223,7 @@ impl Config {
                 p.knobs.push(Knob::default());
             }
             for k in &mut p.knobs {
-                k.max = k.max.min(100);
+                k.max = k.max.min(k.target.max_level());
                 k.min = k.min.min(k.max);
                 if parse_color(&k.color).is_none() {
                     k.color = "#6c8cff".into();
@@ -333,6 +343,20 @@ mod tests {
         assert_eq!(p.knobs[0].color, "#6c8cff");
         assert_eq!((p.knobs[0].min, p.knobs[0].max), (40, 40));
         assert_eq!(p.knobs[0].target, Target::Apps { apps: vec!["spotify.exe".into()] });
+    }
+
+    #[test]
+    fn caps_range_by_target() {
+        let mut c = Config::default();
+        c.normalize();
+        let k = &mut c.profiles[0].knobs;
+        k[0].target = Target::Apps { apps: vec!["marquee.exe".into()] };
+        k[0].max = 250;
+        k[1].target = Target::Master { device: None };
+        k[1].max = 160;
+        c.normalize();
+        let k = &c.profiles[0].knobs;
+        assert_eq!((k[0].max, k[1].max), (200, 100));
     }
 
     #[test]

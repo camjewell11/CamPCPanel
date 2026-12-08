@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { actionSummary, knobTitle, targetGlyph } from "./describe";
+import { actionSummary, boostDb, knobTitle, targetGlyph } from "./describe";
 import { AppIcon, Glyph } from "./icons";
 import type { AppInfo, Device, KnobLive, Profile } from "./types";
 
@@ -28,9 +28,12 @@ function Dial({ live, selected }: { live: KnobLive; selected: boolean }) {
           cx="84"
           cy="84"
           r={R}
-          strokeDasharray={`${Math.max(0.01, (SWEEP * level) / 100)} ${C}`}
+          strokeDasharray={`${Math.max(0.01, (SWEEP * Math.min(level, 100)) / 100)} ${C}`}
           transform="rotate(135 84 84)"
         />
+      )}
+      {!off && !live.muted && level > 100 && (
+        <circle className="boost" cx="84" cy="84" r={R} strokeDasharray={`${(SWEEP * (level - 100)) / 100} ${C}`} transform="rotate(135 84 84)" />
       )}
       <circle cx="84" cy="84" r="49" className="knurl" />
       <circle cx="84" cy="84" r="45" fill="url(#cap)" />
@@ -58,7 +61,7 @@ export function Deck({ profile, knobs, selected, onSelect, known, focused, profi
       {profile.knobs.map((k, i) => {
         const live = knobs[i] ?? { position: null, level: null, muted: false, pressed: false };
         const app = k.target.kind === "apps" ? k.target.apps[0] : k.target.kind === "focused" ? focused : null;
-        const lit = live.level === null ? 0.1 : live.muted ? 0.06 : 0.14 + (0.3 * live.level) / 100;
+        const lit = live.level === null ? 0.1 : live.muted ? 0.06 : 0.14 + (0.3 * Math.min(live.level, 100)) / 100;
         return (
           <button
             key={i}
@@ -74,7 +77,7 @@ export function Deck({ profile, knobs, selected, onSelect, known, focused, profi
               {app ? <AppIcon app={app} known={known} size={18} /> : <Glyph name={targetGlyph(k.target)} size={17} />}
               <span className="truncate">{knobTitle(k, known, focused)}</span>
             </span>
-            <span className="slot-level">
+            <span className={`slot-level${!live.muted && (live.level ?? 0) > 100 ? " boosted" : ""}`} title={(live.level ?? 0) > 100 ? `Boosted ${boostDb(live.level ?? 0)}` : undefined}>
               {live.muted ? (
                 <span className="muted-tag">
                   <Glyph name="muted" size={16} /> Muted

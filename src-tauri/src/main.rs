@@ -319,6 +319,14 @@ fn main() {
             open_data_dir,
             known_app,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running CamPanel");
+        .build(tauri::generate_context!())
+        .expect("error while building CamPanel")
+        .run(|app, event| {
+            // Put a volume boost back before going, so Windows isn't left turned up.
+            if let tauri::RunEvent::Exit = event {
+                let (done, wait) = mpsc::channel();
+                app.state::<AppState>().send(Msg::Shutdown(done));
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+            }
+        });
 }

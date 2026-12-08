@@ -10,6 +10,8 @@
   --faint: #626976;
   --danger: #ff6b6b;
   --accent: #5b8cff;
+  /* Volume past 100%: the one colour that isn't a knob's. */
+  --boost: #ffb347;
   --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-panel: Bahnschrift, "Segoe UI Variable Display", "Segoe UI", sans-serif;
   color-scheme: dark;
@@ -369,6 +371,15 @@ main {
   transition: stroke-dasharray 0.18s ease-out;
 }
 
+.dial .boost {
+  fill: none;
+  stroke: var(--boost);
+  stroke-width: 4;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 4px var(--boost));
+  transition: stroke-dasharray 0.18s ease-out;
+}
+
 .dial .level.muted {
   stroke: #5a606b;
   filter: none;
@@ -420,6 +431,12 @@ main {
   font-size: 17px;
   color: var(--muted);
   margin-left: 2px;
+}
+
+.slot-level.boosted,
+.overlay-level.boosted,
+.level-num.boosted {
+  color: var(--boost);
 }
 
 .slot-level .idle {
@@ -855,6 +872,14 @@ input[type="range"] {
   background: var(--accent);
 }
 
+.dual.boostable::before {
+  background: linear-gradient(to right, var(--line) var(--full), rgba(255, 179, 71, 0.3) var(--full));
+}
+
+.dual.boostable::after {
+  background: linear-gradient(to right, var(--accent) var(--split), var(--boost) var(--split));
+}
+
 .dual input {
   position: absolute;
   inset: 0;
@@ -1266,6 +1291,16 @@ html.overlay-window body {
   height: 100%;
   background: var(--knob);
   box-shadow: 0 0 10px var(--knob);
+  transition: width 0.12s ease-out;
+}
+
+.overlay-bar i {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  background: var(--boost);
+  box-shadow: 0 0 10px var(--boost);
   transition: width 0.12s ease-out;
 }
 

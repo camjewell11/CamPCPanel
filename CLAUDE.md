@@ -26,5 +26,14 @@ features and layout.
 - Profile auto-switch fires only when focus changes. It ignores CamPanel itself and shell
   processes.
 - The overlay window is non-activating and click-through; it must never take focus.
+- Volume boost (app knobs up to 200%) lives in `audio.rs`. It raises the default output's dB by
+  the gain and divides every app's own volume on that device by the same gain, so other apps
+  sound unchanged. The gain is whatever the loudest app needs, capped by the device's max dB.
+  When raising, lower the apps before the device, or something blares. Ending a boost restores
+  the exact base scalar. A Windows volume change during a boost becomes the new boosted level.
+  Changing the default output ends the boost.
+- The boost state is saved to `boost.json` in the data dir, so a crash can be undone on the next
+  start (`recover_boost`). A clean exit ends the boost through `Msg::Shutdown` from the
+  `RunEvent::Exit` handler. Don't bypass that path with `std::process::exit`.
 - Design: gunmetal palette. Bahnschrift for numbers and labels, Segoe UI Variable for everything
   else. The accent is the selected knob's color. Avoid all-caps labels and middle-dot meta strings.
