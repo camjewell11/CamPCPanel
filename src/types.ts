@@ -137,6 +137,8 @@ export interface OverlayInfo {
   app: string | null;
   level: number | null;
   muted: boolean;
+  /** The knob asked for more than the apps could get: the boost is out of room on this device. */
+  capped: boolean;
   color: string;
 }
 

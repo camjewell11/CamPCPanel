@@ -96,6 +96,8 @@ pub struct OverlayInfo {
     pub app: Option<String>,
     pub level: Option<u8>,
     pub muted: bool,
+    /// The knob asked for more than the apps could get: the boost is out of room on this device.
+    pub capped: bool,
     pub color: String,
 }
 
@@ -352,12 +354,17 @@ impl Engine {
             Resolved::Apps(apps) => self.audio.set_apps_volume(&Matcher::Apps(apps), level) > 0,
             Resolved::Except(apps) => self.audio.set_apps_volume(&Matcher::AllExcept(apps), level) > 0,
         };
-        let muted = if found { self.target_state(&r).is_some_and(|s| s.1) } else { false };
-        self.live.knobs[i].level = found.then_some(pct(level));
+        let state = if found { self.target_state(&r) } else { None };
+        let muted = state.is_some_and(|s| s.1);
+        // Show what the apps actually got: a boost stops where the device runs out of volume.
+        let capped = matches!(r, Resolved::Apps(_) | Resolved::Except(_)) && state.is_some_and(|s| s.0 + 0.015 < level);
+        let got = if capped { state.map_or(level, |s| s.0) } else { level };
+        self.live.knobs[i].level = found.then_some(pct(got));
         self.live.knobs[i].muted = muted;
         let mut info = self.describe(&k, &r);
-        info.level = Some(pct(level));
+        info.level = Some(pct(got));
         info.muted = muted;
+        info.capped = capped;
         if !found && !matches!(r, Resolved::Nothing) {
             info.detail = match k.target {
                 Target::Focused => "No audio from this app".into(),
@@ -443,7 +450,7 @@ impl Engine {
             (Target::None, _) => ("Not assigned".to_string(), String::new(), "none", None),
         };
         let title = if k.label.trim().is_empty() || matches!(k.target, Target::Focused) { title } else { k.label.trim().to_string() };
-        OverlayInfo { title, detail, glyph, app, level: None, muted: false, color: k.color.clone() }
+        OverlayInfo { title, detail, glyph, app, level: None, muted: false, capped: false, color: k.color.clone() }
     }
 
     // ---- buttons ----
@@ -510,7 +517,7 @@ impl Engine {
                     self.audio.set_endpoint_mute(Flow::Input, None, !muted);
                     let detail = self.audio.device_display_name(Flow::Input, None).unwrap_or_default();
                     self.show_overlay(
-                        OverlayInfo { title: "Microphone".into(), detail, glyph: "mic", app: None, level: Some(pct(level)), muted: !muted, color: k.color.clone() },
+                        OverlayInfo { title: "Microphone".into(), detail, glyph: "mic", app: None, level: Some(pct(level)), muted: !muted, capped: false, color: k.color.clone() },
                         false,
                     );
                     self.update_levels();
@@ -567,6 +574,7 @@ impl Engine {
                 app: None,
                 level: level.map(|l| pct(l.0)),
                 muted: level.is_some_and(|l| l.1),
+                capped: false,
                 color: color.to_string(),
             },
             false,
@@ -600,6 +608,7 @@ impl Engine {
                 app: None,
                 level: None,
                 muted: false,
+                capped: false,
                 color: p.knobs[0].color.clone(),
             };
             self.show_overlay(info, false);

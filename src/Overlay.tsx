@@ -28,7 +28,9 @@ export function Overlay() {
       </div>
       <div className="overlay-text">
         <span className="overlay-title">{info.title}</span>
-        <span className="overlay-detail">{info.muted ? "Muted" : boosted ? `Boosted ${boostDb(level)}` : info.detail}</span>
+        <span className="overlay-detail">
+          {info.muted ? "Muted" : info.capped ? (boosted ? `Boost maxed at ${boostDb(level)}` : "No room to boost here") : boosted ? `Boosted ${boostDb(level)}` : info.detail}
+        </span>
       </div>
       {level !== null && (
         <span className={`overlay-level${boosted ? " boosted" : ""}`}>
